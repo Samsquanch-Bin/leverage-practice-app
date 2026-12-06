@@ -271,6 +271,7 @@ select{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--line);
   <section class="card" id="botMain"></section>
   <section class="card"><h3>Activity</h3><div id="botLog"></div></section>
   <section class="card"><h3>Past runs</h3><div id="botRuns"></div></section>
+  <section class="card"><h3>What the bot has learned</h3><div id="botLearn"></div></section>
   <p class="disc">The bot trades practice money using the same indicator signals as the Analysis tab. It can and will lose — watch its past runs to see how it really does.</p>
   </div>
   <p class="foot">Practice only, no real money. Live prices from Binance public market data. Fees: 0.05% market, 0.02% limit. Funding: 0.01% every 8h (longs pay shorts). Stop losses, take profits, limit orders and liquidations are only checked while this page is open.</p>
@@ -644,7 +645,7 @@ function setupModal(first){
     m.querySelectorAll('[data-v]').forEach(b=>b.onclick=()=>{m.querySelector('#sb').value=b.dataset.v});
     const x=m.querySelector('[data-x]');if(x)x.onclick=closeModal;
     m.querySelector('#sbgo').onclick=()=>{const v=num(m.querySelector('#sb').value);if(!v||v<10){m.querySelector('#sb').focus();return}
-      const ui=S?.ui,an=S?.ana;S=fresh(Math.round(v*100)/100);if(ui)S.ui=ui;if(an)S.ana=an;posSig=ordSig=hisSig=null;warned.clear();save();closeModal();renderAll();draw()};
+      const ui=S?.ui,an=S?.ana,lr=S?.learn;S=fresh(Math.round(v*100)/100);if(ui)S.ui=ui;if(an)S.ana=an;if(lr)S.learn=lr;posSig=ordSig=hisSig=null;warned.clear();save();closeModal();renderAll();draw()};
   });
 }
 function editModal(p){
@@ -727,7 +728,7 @@ const kc={};
 async function getK(sym,t){
   const key=sym+'|'+t,c=kc[key];if(c&&Date.now()-c.at<TTL[t])return c.rows;
   const r=await fetch(`${REST}/klines?symbol=${sym}USDT&interval=${t}&limit=250`);if(!r.ok)throw new Error('data '+r.status);
-  const rows=(await r.json()).map(k=>({t:+k[0],o:+k[1],h:+k[2],l:+k[3],c:+k[4],v:+k[5]}));kc[key]={at:Date.now(),rows};return rows;
+  const rows=(await r.json()).map(k=>({t:+k[0],o:+k[1],h:+k[2],l:+k[3],c:+k[4],v:+k[5],tb:+k[9]}));kc[key]={at:Date.now(),rows};return rows;
 }
 
 /* --- indicators --- */
@@ -756,7 +757,105 @@ function tfStats(r){
   if(R>55)s+=8;else if(R<45)s-=8;if(R>75)s-=12;if(R<25)s+=12;if(bb>1)s-=6;if(bb<0)s+=6;
   s=Math.max(-100,Math.min(100,Math.round(s/(E200?74:64)*100)));
   const trend=s>=50?'Strong up':s>=20?'Up':s<=-50?'Strong down':s<=-20?'Down':'Sideways';
-  return {p,E20,E50,E200,rsi:R,hist:H,histUp:H>Hp,atr:A,atrPct:A/p*100,bb,vol,score:s,trend,stretch:(p-E20)/A,lv:levelsOf(r,A,p)};
+  return {p,E20,E50,E200,rsi:R,hist:H,histUp:H>Hp,atr:A,atrPct:A/p*100,bb,vol,score:s,trend,stretch:(p-E20)/A,lv:levelsOf(r,A,p),...extraStats(r)};
+}
+
+/* --- extra indicators for the smart filters --- */
+const trOf=(r,i)=>Math.max(r[i].h-r[i].l,Math.abs(r[i].h-r[i-1].c),Math.abs(r[i].l-r[i-1].c));
+function adxCalc(r,n=14){
+  if(r.length<n*3)return{adx:20,pdi:0,mdi:0};
+  let sTR=0,sP=0,sM=0;const dx=[];
+  for(let i=1;i<r.length;i++){
+    const up=r[i].h-r[i-1].h,dn=r[i-1].l-r[i].l,p=up>dn&&up>0?up:0,m=dn>up&&dn>0?dn:0,t=trOf(r,i);
+    if(i<=n){sTR+=t;sP+=p;sM+=m;if(i<n)continue}else{sTR=sTR-sTR/n+t;sP=sP-sP/n+p;sM=sM-sM/n+m}
+    const pdi=sTR?100*sP/sTR:0,mdi=sTR?100*sM/sTR:0;dx.push(pdi+mdi?100*Math.abs(pdi-mdi)/(pdi+mdi):0);
+  }
+  let adx=dx.slice(0,n).reduce((a,b)=>a+b,0)/n;for(let i=n;i<dx.length;i++)adx=(adx*(n-1)+dx[i])/n;
+  return{adx,pdi:sTR?100*sP/sTR:0,mdi:sTR?100*sM/sTR:0};
+}
+function extraStats(r){
+  const n=r.length,w=r.slice(-15);let s=0;for(let i=1;i<w.length;i++)s+=trOf(w,i);
+  const hh=Math.max(...w.slice(1).map(x=>x.h)),ll=Math.min(...w.slice(1).map(x=>x.l));
+  const chop=hh>ll?100*Math.log10(s/(hh-ll))/Math.log10(14):50;
+  const trs=[];for(let i=Math.max(1,n-100);i<n;i++)trs.push(trOf(r,i));
+  const avg=a=>a.reduce((x,y)=>x+y,0)/Math.max(1,a.length),volR=avg(trs.slice(-14))/(avg(trs)||1);
+  const c=r.slice(-11,-1),v=c.reduce((a,x)=>a+(x.v||0),0),tb=c.reduce((a,x)=>a+(isFinite(x.tb)?x.tb:(x.v||0)/2),0);
+  const flow=v?(tb/v-.5)*2:0;
+  return{...adxCalc(r),chop,volR,flow};
+}
+/* --- live order book --- */
+const dc={};
+async function getDepth(sym){
+  const c=dc[sym];if(c&&Date.now()-c.at<5000)return c.d;
+  const r=await fetch(`${REST}/depth?symbol=${sym}USDT&limit=100`);if(!r.ok)throw new Error('depth');
+  const j=await r.json(),bids=j.bids.map(([p,q])=>[+p,+q]),asks=j.asks.map(([p,q])=>[+p,+q]);
+  if(!bids.length||!asks.length)throw new Error('empty book');
+  const mid=(bids[0][0]+asks[0][0])/2,usd=a=>a.reduce((s,[p,q])=>s+p*q,0),b=usd(bids),a=usd(asks);
+  const wall=arr=>{const v=arr.map(([p,q])=>[p,p*q]),avg=v.reduce((s,x)=>s+x[1],0)/v.length,big=v.filter(x=>x[1]>avg*8).sort((x,y)=>Math.abs(x[0]-mid)-Math.abs(y[0]-mid))[0];return big?{p:big[0],usd:big[1]}:null};
+  const d={mid,imb:b+a?(b-a)/(b+a):0,bidWall:wall(bids),askWall:wall(asks)};dc[sym]={at:Date.now(),d};return d;
+}
+/* --- self-learning: remember the conditions of every bot trade and how it turned out --- */
+function featsOf(sym,side,m,btcAlign,conf){
+  const h=new Date().getHours();
+  return {
+    [`Coin: ${sym} ${side>0?'longs':'shorts'}`]:1,
+    [`Direction: ${side>0?'longs':'shorts'}`]:1,
+    [`Trend strength: ${m.adx<20?'weak':m.adx<30?'medium':'strong'}`]:1,
+    [`RSI at entry: ${m.rsi<40?'below 40':m.rsi<=60?'40–60':'above 60'}`]:1,
+    [`Volume flow: ${m.flow*side>.15?'with the trade':m.flow*side<-.15?'against the trade':'neutral'}`]:1,
+    [`Volatility: ${m.volR<.8?'quiet':m.volR>1.5?'high':'normal'}`]:1,
+    [`Bitcoin: ${btcAlign}`]:1,
+    [`Time of day: ${h<6?'night (12–6am)':h<12?'morning':h<18?'afternoon':'evening'}`]:1,
+    [`Signal confidence: ${conf<60?'50–59%':conf<70?'60–69%':'70%+'}`]:1};
+}
+function learnAdj(f){
+  const L=S.learn?.stats||{},parts=[];
+  for(const k in f){const s=L[k];if(!s||s.n<8)continue;const avg=s.R/s.n,a=Math.max(-5,Math.min(5,avg*8));parts.push([k,a,avg,s.n])}
+  const adj=Math.max(-15,Math.min(15,parts.reduce((x,p)=>x+p[1],0)));
+  const notes=parts.filter(p=>Math.abs(p[1])>=2).sort((x,y)=>Math.abs(y[1])-Math.abs(x[1])).slice(0,2)
+    .map(([k,a,avg,n])=>[`Learned: "${k}" trades average ${avg>=0?'+':''}${avg.toFixed(2)}R over ${n} trades`,a>0?1:-1]);
+  return{adj:Math.round(adj),notes};
+}
+function learnRecord(f,R){
+  if(!isFinite(R))return;S.learn=S.learn||{n:0,stats:{}};S.learn.n++;
+  for(const k in f){const s=S.learn.stats[k]||(S.learn.stats[k]={n:0,w:0,R:0});s.n++;if(R>0)s.w++;s.R+=Math.max(-3,Math.min(5,R))}
+}
+/* --- the smart layer: checks a chart signal against everything else before trusting it --- */
+async function smartCall(sym,call,st,sy){
+  if(!call||!call.side)return call;
+  const m=st[sy.main],side=call.side,N=[];let conf=call.conf,block='',btcAlign='is Bitcoin';
+  if(m.chop>61.8||m.adx<18)block=`Choppy, sideways market on ${sy.main} (trend strength ${m.adx.toFixed(0)}) — trend trades usually lose here`;
+  else if(m.adx>25&&m.chop<50){conf+=5;N.push([`Strong, clean trend on ${sy.main} (trend strength ${m.adx.toFixed(0)})`,1])}
+  if(!block&&m.volR<.5)block='Market is too quiet right now — fees would eat any profit';
+  if(!block&&m.volR>2.5)block=`Market is too wild right now (${m.volR.toFixed(1)}× normal swings) — stops can get skipped`;
+  if(sym!=='BTC'){btcAlign='neutral';try{const b=tfStats(await getK('BTC',sy.main));if(b){
+    if(b.score*side<=-30){btcAlign='against';if(!block)block=`Bitcoin is heading the other way (${b.trend.toLowerCase()} on ${sy.main}) — most coins follow it`}
+    else if(b.score*side>=30){btcAlign='with';conf+=5;N.push([`Bitcoin agrees (${b.trend.toLowerCase()} on ${sy.main})`,1])}}}catch(e){}}
+  const fl=m.flow*side,buyPct=Math.round((m.flow/2+.5)*100);
+  if(fl<-.15){conf-=10;N.push([`${side>0?'Sellers':'Buyers'} are dominating recent volume (${buyPct}% buying)`,-1])}
+  else if(fl>.15){conf+=6;N.push([`${side>0?'Buyers':'Sellers'} are in control of recent volume (${buyPct}% buying)`,1])}
+  try{const d=await getDepth(sym),ib=d.imb*side;
+    if(ib<-.3){conf-=8;N.push([`Order book leans against this trade (${Math.round(Math.abs(d.imb)*100)}% more ${side>0?'sellers':'buyers'} waiting)`,-1])}
+    else if(ib>.3){conf+=4;N.push([`Order book supports this trade (${Math.round(Math.abs(d.imb)*100)}% more ${side>0?'buyers':'sellers'} waiting)`,1])}
+    const wa=side>0?d.askWall:d.bidWall;if(wa&&Math.abs(wa.p-d.mid)<m.atr*.75){conf-=8;N.push([`Big ${side>0?'sell':'buy'} wall (${usd(wa.usd)}) at ${fp(wa.p)} is right in the way`,-1])}
+    const wb=side>0?d.bidWall:d.askWall;if(wb&&Math.abs(wb.p-d.mid)<m.atr*.75){conf+=3;N.push([`Big ${side>0?'buy':'sell'} wall at ${fp(wb.p)} backs this trade`,1])}
+  }catch(e){}
+  const feat=featsOf(sym,side,m,btcAlign,conf),L=learnAdj(feat);conf+=L.adj;N.push(...L.notes);
+  conf=Math.max(5,Math.min(95,Math.round(conf)));
+  const ok=!block&&conf>=50;
+  const out={...call,reasons:[...call.reasons,...N],conf,side:ok?side:0,feat,block,smart:true};
+  if(block){out.reasons.unshift([block,-1]);out.head=`Wait — ${block.split(' — ')[0].toLowerCase()}`}
+  else if(!ok)out.head=`Wait — leaning ${nm(side).toLowerCase()}, but the extra checks cut confidence to ${conf}%`;
+  return out;
+}
+/* --- take part of a position off --- */
+function partialClose(p,frac,price,reason){
+  const q=p.qty*frac,m=p.margin*frac,cost=p.cost*frac,m0=p.margin0*frac,pnl=(price-p.entry)*q*p.side,fee=price*q*TAKER,ret=Math.max(0,m+pnl-fee);
+  p.qty-=q;p.margin-=m;p.margin0-=m0;p.cost-=cost;S.fees+=fee;
+  if(p.bot&&S.bot&&S.bot.id===p.bot)S.bot.cash+=ret;else S.cash+=ret;
+  p.realized=(p.realized||0)+(ret-cost);
+  S.his.unshift({sym:p.sym,side:p.side,lev:p.lev,entry:p.entry,exit:price,qty:q,margin:m0,net:ret-cost,reason,t0:p.t,t1:Date.now(),fees:fee,funding:0,sl:p.sl||null,tp:p.tp||null,bot:!!p.bot});
+  posSig=null;save();toast(`${p.sym} ${sideName(p.side)}: took ${Math.round(frac*100)}% off for ${sgn(ret-cost)}`);
 }
 
 /* --- the call --- */
@@ -846,7 +945,8 @@ async function refreshAna(){
   try{
     const st={};await Promise.all(ALLTF.map(async t=>{st[t]=tfStats(await getK(sym,t))}));
     if(sym===cur&&k===S.ana.style){
-      const call=callFrom(st,k),m=st[STY[k].main];
+      const call=await smartCall(sym,callFrom(st,k),st,STY[k]),m=st[STY[k].main];
+      if(sym!==cur||k!==S.ana.style){aBusy=false;return}
       const su=call&&call.side?setupFrom(sym,call.side,m):null;
       A={sym,style:k,st,call,setup:su,t:Date.now()};aErr='';
       if(call)onSignal(sym,k,call,su);
@@ -859,7 +959,7 @@ async function scan(){
   for(const sym of COINS){
     if(k!==S.ana.style)break;
     try{const st={};for(const t of STY[k].tfs)st[t]=tfStats(await getK(sym,t));
-      const call=callFrom(st,k);if(call&&k===S.ana.style)onSignal(sym,k,call,call.side?setupFrom(sym,call.side,st[STY[k].main]):null)}catch(e){}
+      const call=await smartCall(sym,callFrom(st,k),st,STY[k]);if(call&&k===S.ana.style)onSignal(sym,k,call,call.side?setupFrom(sym,call.side,st[STY[k].main]):null)}catch(e){}
   }
   scanBusy=false;renderScan();
 }
@@ -1073,9 +1173,10 @@ function startBot(){
   keepAwake(true);renderBot();botLoop();
 }
 function botClosed(p,net,reason){
-  const B=S.bot;B.closed++;if(net>0)B.wins++;B.cool=Date.now()+15000;
+  const B=S.bot,total=net+(p.realized||0);B.closed++;if(total>0)B.wins++;B.cool=Date.now()+15000;
+  if(p.feat&&p.riskUsd)learnRecord(p.feat,total/p.riskUsd);
   const why=reason.replace(/^Bot: /,'');
-  setTimeout(()=>blog(`Closed ${p.sym} ${sideName(p.side)} (${why.toLowerCase()}): ${sgn(net)}`));
+  setTimeout(()=>blog(`Closed ${p.sym} ${sideName(p.side)} (${why.toLowerCase()}): ${sgn(total)} for the whole trade${p.riskUsd?` (${(total/p.riskUsd>=0?'+':'')+(total/p.riskUsd).toFixed(1)}R)`:''}`));
 }
 function finishBot(reason){
   const B=S.bot;if(!B)return;
@@ -1090,21 +1191,26 @@ function finishBot(reason){
 }
 async function botSignals(B){
   const sy=B.win<=10?BOTMICRO:STY.scalp,out={};
-  await Promise.all(COINS.map(async sym=>{try{const st={};for(const t of sy.tfs)st[t]=tfStats(await getK(sym,t));const c=callFrom(st,sy);if(c)out[sym]={c,m:st[sy.main]}}catch(e){}}));
+  await Promise.all(COINS.map(async sym=>{try{const st={};for(const t of sy.tfs)st[t]=tfStats(await getK(sym,t));const c=callFrom(st,sy);if(c)out[sym]={c,m:st[sy.main],st}}catch(e){}}));
   return out;
 }
 async function botLoop(){
   const B=S.bot;if(!B||botBusy)return;botBusy=true;
   try{
     if(Date.now()>=B.end){finishBot('Time’s up');return}
-    const sigs=await botSignals(B);botSigs=sigs;
+    const sy=B.win<=10?BOTMICRO:STY.scalp,sigs=await botSignals(B);botSigs=sigs;
     if(S.bot!==B)return;
     if(Date.now()>=B.end){finishBot('Time’s up');return}
-    /* manage the open trade */
+    /* manage the open trade: half off at +1R, then trail the rest */
     for(const p of S.pos.filter(p=>p.bot===B.id)){
       const pr=px[p.sym];if(!pr)continue;
-      const r=(pr-p.entry)*p.side/Math.abs(p.entry-p.sl0);
-      if(r>=1&&!p.be){p.be=true;p.sl=p.entry*(1+p.side*.0011);save();blog(`${p.sym} is up 1R — moved stop to break-even (${fp(p.sl)})`)}
+      const R0=Math.abs(p.entry-p.sl0),r=(pr-p.entry)*p.side/R0;
+      if(r>=1&&!p.part){
+        p.part=true;partialClose(p,.5,pr,'Bot: partial profit');
+        p.sl=p.entry*(1+p.side*.0011);p.tp=p.entry+p.side*3*R0;save();
+        blog(`${p.sym} hit +1R — took half the profit, stop moved to break-even, letting the rest run with a trailing stop`);
+      }
+      if(p.part&&p.trail){const t=pr-p.side*p.trail;if(p.side>0?t>p.sl:t<p.sl){p.sl=t;posSig=null;save()}}
       const c=sigs[p.sym]?.c;
       if(c&&c.side===-p.side){closePos(p,'Bot: signal flipped',pr)}
     }
@@ -1114,9 +1220,15 @@ async function botLoop(){
       if(left<quiet){if(!/No new trades/.test(B.status))blog(`No new trades in the last ${mmss(quiet)} — waiting for time to run out`)}
       else if(Date.now()<B.cool){}
       else{
-        const best=Object.entries(sigs).filter(([s,x])=>x.c.side&&px[s]).sort((a,b)=>b[1].c.conf-a[1].c.conf||Math.abs(b[1].c.score)-Math.abs(a[1].c.score))[0];
-        if(!best){if(!/^Waiting/.test(B.status))blog('Waiting — no coin has a strong enough signal yet')}
-        else botOpen(B,best[0],best[1]);
+        const cands=Object.entries(sigs).filter(([s,x])=>x.c.side&&px[s]).sort((a,b)=>b[1].c.conf-a[1].c.conf||Math.abs(b[1].c.score)-Math.abs(a[1].c.score)).slice(0,3);
+        let opened=false,why='';
+        for(const [sym,x] of cands){
+          const sc=await smartCall(sym,x.c,x.st,sy);
+          if(S.bot!==B)return;
+          if(sc.side){botOpen(B,sym,{c:sc,m:x.m});opened=true;break}
+          if(!why)why=`Skipped ${sym} ${nm(x.c.side).toLowerCase()}: ${sc.block?sc.block.split(' — ')[0].toLowerCase():'extra checks cut confidence to '+sc.conf+'%'}`;
+        }
+        if(!opened){const msg=cands.length?why:'Waiting — no coin has a strong enough signal yet';if(B.status!==msg)blog(msg)}
       }
     }
   }catch(e){}
@@ -1132,8 +1244,9 @@ function botOpen(B,sym,{c,m}){
   const margin=Math.floor(B.cash*.98/(1+lev*TAKER)*100)/100;
   if(margin<1){finishBot('Bot ran out of money');return}
   const fee=margin*lev*TAKER;B.cash-=margin+fee;
-  const p=openPos(sym,side,lev,margin,price,fee,sl,tp);p.bot=B.id;p.sl0=sl;B.trades++;save();
-  blog(`Opened ${sym} ${sideName(side)} ${lev}x at ${fp(price)} with ${usd(margin)} — ${c.conf}% signal. Stop ${fp(sl)}, target ${fp(tp)}`);
+  const p=openPos(sym,side,lev,margin,price,fee,sl,tp);p.bot=B.id;p.sl0=sl;p.trail=Math.max(a,dist*.8);p.feat=c.feat||null;p.riskUsd=margin*lev*dist/price+fee*2;B.trades++;save();
+  const top=(c.reasons||[]).filter(r=>r[1]>0).slice(-2).map(r=>r[0].split(' (')[0].toLowerCase()).join('; ');
+  blog(`Opened ${sym} ${sideName(side)} ${lev}x at ${fp(price)} with ${usd(margin)} — ${c.conf}% confidence${top?' ('+top+')':''}. Stop ${fp(sl)}, first target ${fp(tp)}`);
   renderAll();
 }
 setInterval(()=>{if(S&&S.bot)botLoop()},5000);
@@ -1144,7 +1257,7 @@ function renderBot(){
   if(!B){
     const lev=BRISK[c.risk].lev,last=S.botRuns&&S.botRuns[0];
     el.innerHTML=`<div class="aname">Make Me Money</div>
-      <p class="small mute" style="margin:2px 0 12px">An auto-trading bot. It scans all 10 coins, goes long or short on the strongest signal, and decides when to sell. Practice money only.</p>
+      <p class="small mute" style="margin:2px 0 12px">An auto-trading bot. It scans all 10 coins, checks each signal against market type, Bitcoin, volume flow, the live order book and what it has learned, then goes long or short. It takes half the profit at the first target and trails the rest. Practice money only.</p>
       ${last&&Date.now()-last.t1<6e5?`<div class="ccard"><b>Last run: <span class="${cls(last.pnl)}">${sgn(last.pnl)}</span></b> <span class="mute small">(${pct(last.pnl/last.budget*100)}) · ${last.trades} trade${last.trades==1?'':'s'} · ${wlabel(last.win)} · ${BRISK[last.risk].label}</span></div>`:''}
       <div class="lab">Time window</div><div class="seg4" id="bWin">${WINS.map(w=>`<button data-v="${w}" class="${c.win===w?'on':''}">${wlabel(w)}</button>`).join('')}</div>
       <div class="lab">Risk</div><div class="seg3" id="bRisk">${Object.entries(BRISK).map(([k,v])=>`<button data-v="${k}" class="${c.risk===k?'on':''}">${v.label} · ${v.lev}x</button>`).join('')}</div>
@@ -1168,7 +1281,7 @@ function renderBot(){
     $('bStop').onclick=()=>finishBot('Stopped by you');
     botPosSig='';
   }
-  renderBotLog();renderBotRuns();botLive();
+  renderBotLog();renderBotRuns();renderBotLearn();botLive();
 }
 function botLive(){
   const B=S&&S.bot;if(!B||!$('bVal'))return;
@@ -1189,6 +1302,16 @@ function botLive(){
 function renderBotLog(){
   const L=S.bot?S.bot.log:S.lastBotLog||[];
   $('botLog').innerHTML=L.length?`<div class="blog">${L.slice(0,40).map(x=>`<span>${new Date(x.t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})}</span><span>${esc(x.m)}</span>`).join('')}</div>`:'<p class="empty">The bot’s decisions will show up here.</p>';
+}
+function renderBotLearn(){
+  const L=S.learn,el=$('botLearn');
+  if(!L||!L.n){el.innerHTML=`<p class="small mute" style="margin:0">Every bot trade is remembered with its conditions: trend strength, RSI, volume flow, volatility, what Bitcoin was doing, time of day, coin and confidence. After about 8 trades in a condition, the bot starts trusting what wins and avoiding what loses.</p>`;return}
+  const rows=Object.entries(L.stats).filter(([k,v])=>v.n>=3).map(([k,v])=>({k,n:v.n,wr:v.w/v.n,avg:v.R/v.n})).sort((a,b)=>b.avg-a.avg);
+  const row=x=>`<div class="hrow"><div>${esc(x.k)}</div><div class="r ${cls(x.avg)}">${x.avg>=0?'+':''}${x.avg.toFixed(2)}R</div><div class="mute">${x.n} trades · ${Math.round(x.wr*100)}% won${x.n>=8?'':' · still learning'}</div><div></div></div>`;
+  el.innerHTML=`<p class="small mute" style="margin:0 0 8px">Learned from ${L.n} bot trade${L.n>1?'s':''}. R = result in units of risk (+1R = won what it risked). Conditions with 8+ trades change the bot's confidence.</p>`+
+    (rows.length?`<div class="lab">Works best</div>${rows.slice(0,5).map(row).join('')}<div class="lab" style="margin-top:12px">Works worst</div>${rows.slice(-5).reverse().filter(x=>!rows.slice(0,5).includes(x)).map(row).join('')||'<p class="small mute">Not enough data yet.</p>'}`:'<p class="small mute">Needs at least 3 trades in a condition to show it.</p>')+
+    `<button class="link" id="learnReset">Reset what it learned</button>`;
+  $('learnReset').onclick=()=>{S.learn={n:0,stats:{}};save();renderBotLearn()};
 }
 function renderBotRuns(){
   const Rn=S.botRuns||[];
